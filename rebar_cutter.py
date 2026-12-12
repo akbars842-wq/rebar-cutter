@@ -16,8 +16,74 @@ from collections import Counter, OrderedDict
 VERSION = "2.0.0"
 
 # масса 1 пог. м, кг: ГОСТ 34028-2016 / ГОСТ 5781-82 (номинальная)
-KGM = {6: 0.222, 8: 0.395, 10: 0.617, 12: 0.888, 14: 1.208, 16: 1.578, 18: 1.998,
-       20: 2.466, 22: 2.984, 25: 3.853, 28: 4.834, 32: 6.313, 36: 7.990, 40: 9.865}
+_KGM_TABLE = {3: 0.055, 4: 0.098, 5: 0.154, 5.5: 0.187, 6: 0.222, 6.5: 0.260, 7: 0.302, 8: 0.395, 9: 0.499,
+              10: 0.617, 12: 0.888, 14: 1.208, 16: 1.578, 18: 1.998, 20: 2.466, 22: 2.984, 25: 3.853, 28: 4.834,
+              32: 6.313, 36: 7.990, 40: 9.865, 45: 12.48, 50: 15.41, 55: 18.65, 60: 22.19, 70: 30.21, 80: 39.46}
+
+
+def kgm_steel(d):
+    """Масса 1 пог. м стали, кг: по таблице ГОСТ, иначе по формуле 0.006165375·d² (ρ=7850 кг/м³)."""
+    try: d = round(float(d), 1)
+    except Exception: return 0.0
+    if d <= 0: return 0.0
+    if d in _KGM_TABLE: return _KGM_TABLE[d]
+    return round(0.006165375 * d * d, 4)
+
+
+class _KGMDict(dict):
+    """Совместим с прежним KGM: любой диаметр 3–100 мм (в т.ч. дробный) даёт массу > 0."""
+    def get(self, d, default=0): v = kgm_steel(d); return v if v > 0 else default
+    def __getitem__(self, d): return kgm_steel(d)
+    def __contains__(self, d):
+        try: return 0 < float(d) <= 100
+        except Exception: return False
+
+
+KGM = _KGMDict(_KGM_TABLE)
+COMPOSITE_RE = re.compile(r"^(АСП|АСК|АКС|АБП|АУП|АНП)", re.I)
+
+GOST_REF = [
+    ("ГОСТ 34028-2016", "Прокат арматурный для ж/б конструкций", "А240, А400, А500, А500С, А500СП, А550СК, А600, А600С, А600К, А800, А800К, А1000; Ø6–50 (для А240 до Ø40)"),
+    ("ГОСТ 5781-82", "Сталь горячекатаная для армирования (старые классы)", "А-I→А240, А-II→А300, А-III→А400, А-IV→А600, А-V→А800, А-VI→А1000; Ø6–80"),
+    ("ГОСТ Р 52544-2006", "Прокат арматурный свариваемый", "А500С, В500С; Ø4–40"),
+    ("ГОСТ 10884-94", "Сталь арматурная термомеханически упрочнённая", "Ат400С, Ат500С, Ат600, Ат600С, Ат600К, Ат800, Ат800К, Ат1000, Ат1000К, Ат1200; Ø6–40"),
+    ("ГОСТ 6727-80", "Проволока холоднотянутая для армирования", "Вр-I (Вр1, В-I): Ø3=0.055, Ø4=0.098, Ø5=0.154 кг/м"),
+    ("ГОСТ 31938-2022", "Арматура композитная полимерная", "АСП, АСК, АБП и др.: плотность не 7850 — масса из файла или справочная ≈0.0016·d² кг/м с пометкой"),
+    ("ГОСТ 13840-68 / ГОСТ Р 53772-2010", "Канаты арматурные", "К-7, К-19 — масса по ГОСТ каната (из файла)"),
+    ("ГОСТ 21.501-2018", "СПДС. Правила выполнения рабочей документации КЖ", "Структура спецификаций: конструкции, разделы, позиции, ВРС"),
+]
+
+
+def gost_for(cls, file_gost=""):
+    if file_gost: return file_gost
+    c = str(cls or "")
+    if COMPOSITE_RE.match(c): return "ГОСТ 31938-2022"
+    if re.match(r"^К-?(7|19)", c): return "ГОСТ 13840-68 / ГОСТ Р 53772-2010"
+    if c.startswith("Ат"): return "ГОСТ 10884-94"
+    if c in ("Вр-I", "В-I", "Вр-II", "В-II", "Вр500", "В500"): return "ГОСТ 6727-80"
+    if c in ("В500С",): return "ГОСТ Р 52544-2006"
+    if c == "А300": return "ГОСТ 5781-82"
+    if re.match(r"^А\d", c): return "ГОСТ 34028-2016"
+    return ""
+
+
+def row_kgm(row):
+    """кг/м для строки: композит — из массы файла (или справочно), сталь — ГОСТ/формула."""
+    if COMPOSITE_RE.match(str(row.cls or "")):
+        if row.mass_unit > 0 and row.length > 0 and row.unit == "шт": return row.mass_unit / (row.length / 1000.0)
+        return round(0.0016 * float(row.diam) ** 2, 4)
+    return kgm_steel(row.diam)
+
+
+def _gkgm(g):
+    return g.get("kgm") or _gkgm(g)
+
+
+def _dnorm(d):
+    try: f = round(float(str(d).replace(",", ".")), 1)
+    except Exception: return 0
+    return int(f) if f == int(f) else f
+
 
 HEADERS = ["Лист (стр. PDF)", "Элемент", "Кол-во элементов", "Поз.", "Диаметр, мм", "Класс стали",
            "Длина, мм", "Кол-во на элемент", "Масса ед., кг", "Ед. (шт / пог.м)", "Примечание"]
@@ -28,13 +94,13 @@ SRC_PATH = "Учебный пример (15 позиций)"
 
 class Row:
     def __init__(self, sheet="", element="", n_elem=1, pos="", diam=0, cls="", length=0, qty=0,
-                 mass_unit=0.0, unit="шт", note=""):
+                 mass_unit=0.0, unit="шт", note="", gost=""):
         self.sheet = str(sheet); self.element = str(element); self.n_elem = int(round(float(n_elem or 1)))
-        self.pos = str(pos); self.diam = int(round(float(diam))); self.cls = norm_class(cls)
+        self.pos = str(pos); self.diam = _dnorm(diam); self.cls = norm_class(cls)
         self.length = float(length or 0); self.qty = float(qty or 0); self.mass_unit = float(mass_unit or 0)
         u = str(unit or "шт").strip().lower().replace(" ", "")
         self.unit = "пог.м" if u.startswith("пог") or u in ("м", "мп", "м.п.") else "шт"
-        self.note = str(note or "")
+        self.note = str(note or ""); self.gost = str(gost or "")
         if self.unit == "шт":
             self.length = int(round(self.length)); self.qty = int(round(self.qty))
 
@@ -43,13 +109,32 @@ class Row:
                 self.qty, self.mass_unit, self.unit, self.note]
 
 
+_ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5", "VI": "6"}
+_OLD_A = {"1": "А240", "2": "А300", "3": "А400", "4": "А600", "5": "А800", "6": "А1000"}
+
+
 def norm_class(s):
-    s = str(s or "").strip().upper().replace(" ", "").replace("-", "")
-    s = s.replace("A", "А").replace("C", "С").replace("K", "К")  # латиница -> кириллица
-    if s in ("АI", "А1", "АI"): return "А240"
-    if s in ("АII", "А2"): return "А300"
-    if s in ("АIII", "А3"): return "А400"
-    return s
+    raw = str(s or "").strip()
+    if not raw: return ""
+    t = raw.upper().replace(" ", "").replace("‑", "-").replace("–", "-")
+    if re.match(r"^B500[ABC]$", t) or re.match(r"^S\d{3}$", t): return t        # EN 10080 / латинские — как есть
+    t = t.replace("A", "А").replace("C", "С").replace("K", "К").replace("B", "В").replace("P", "Р").replace("T", "Т")
+    t = t.replace("АТ", "Ат").replace("ВР", "Вр")
+    m = re.match(r"^А-?(VI|IV|V|III|II|I|[1-6])$", t)
+    if m: return _OLD_A[_ROMAN.get(m.group(1), m.group(1))]
+    m = re.match(r"^А-?(240|300|400|500|550|600|800|1000)(СП|СК|С|К)?$", t)
+    if m: return "А" + m.group(1) + (m.group(2) or "")
+    m = re.match(r"^Ат-?(\d{3,4})(С|К)?$", t)
+    if m: return "Ат" + m.group(1) + (m.group(2) or "")
+    m = re.match(r"^(Вр|В)-?(I|II|1|2)$", t)
+    if m: return m.group(1) + "-" + ("I" if m.group(2) in ("I", "1") else "II")
+    m = re.match(r"^(Вр|В)-?500(С)?$", t)
+    if m: return m.group(1) + "500" + (m.group(2) or "")
+    m = re.match(r"^К-?(7|19)$", t)
+    if m: return "К-" + m.group(1)
+    m = re.match(r"^(АСП|АСК|АКС|АБП|АУП|АНП)", t)
+    if m: return m.group(1)
+    return raw
 
 
 def num(x, default=0.0):
@@ -108,14 +193,19 @@ def read_csv(path):
     return parse_table(list(csv.reader(txt.splitlines(), delimiter=delim)))
 
 
+CLS_ANY = r"(?:Ат\s?-?\d{3,4}\s?[СCКK]?|[АA]\s?-?(?:1000|800|600|550|500|400|300|240)\s?(?:СП|СК|С|C|К|K)?|[АA]-?(?:VI|IV|V|III|II|I)\b|[ВB]р?-?(?:500[СC]?|II|I)\b|B500[ABC]|S\d{3}|К-?(?:7|19)\b|АСП|АСК|АКС|АБП)"
+GOST_RE = re.compile(r"(ГОСТ\s?Р?\s?\d{3,5}(?:\.\d+)?[-–]\d{2,4}|СТО\s?[\d.\-]+)", re.I)
+
+
 def parse_diameter_class(diameter_value, class_value=""):
     raw = str(diameter_value or "").strip()
-    match = re.search(r"(\d{1,2})", raw)
-    diameter = int(match.group(1)) if match else int(num(raw))
+    raw_nog = GOST_RE.sub(" ", raw)
+    match = re.search(r"[ØОO∅⌀]\s*(\d{1,3}(?:[.,]\d)?)", raw_nog) or re.search(r"(\d{1,3}(?:[.,]\d)?)", re.sub(CLS_ANY, " ", raw_nog))
+    diameter = _dnorm(match.group(1)) if match else _dnorm(num(raw))
     steel = str(class_value or "").strip()
     if not steel:
-        match = re.search(r"(?:А|A)\s*(?:500|400|300|240|III|II|I|3|2|1)\s*[СC]?", raw.upper())
-        if match: steel = match.group(0)
+        m = re.search(CLS_ANY, raw_nog)
+        if m: steel = m.group(0)
     return diameter, norm_class(steel)
 
 
@@ -203,7 +293,10 @@ def parse_table(table):
     h = _normalize_clipboard_headers(table[hi])
     c = dict(sheet=idx(h, "лист") if idx(h, "лист") is not None else idx(h, "стр"), el=None,
              nel=idx(h, "кол", "элемент"), pos=idx(h, "поз"), d=idx(h, "диаметр"), cl=idx(h, "класс"),
-             L=idx(h, "длина"), q=idx(h, "кол", "на"), m=idx(h, "масса"), u=idx(h, "ед"), note=idx(h, "примеч"))
+             L=idx(h, "длина"), q=idx(h, "кол", "на"), m=idx(h, "масса"), u=idx(h, "ед"), note=idx(h, "примеч"),
+             g=idx(h, "обознач") if idx(h, "обознач") is not None else idx(h, "гост"))
+    if c["cl"] is None: c["cl"] = idx(h, "марка", "стал") if idx(h, "марка", "стал") is not None else idx(h, "марка", "армат")
+    if c["el"] is None: c["el"] = idx(h, "конструкц")
     if c["el"] is None:
         for i, x in enumerate(h):
             if str(x or "").strip().lower() in ("элемент", "марка", "марка элемента"): c["el"] = i
@@ -221,11 +314,64 @@ def parse_table(table):
         if diameter <= 0 or quantity <= 0: continue
         rows.append(Row(get(row, "sheet"), get(row, "el"), num(get(row, "nel"), 1) or 1, get(row, "pos"),
                         diameter, steel, num(get(row, "L")), quantity, num(get(row, "m")),
-                        get(row, "u", "шт"), get(row, "note")))
+                        get(row, "u", "шт"), get(row, "note"),
+                        (GOST_RE.search(str(get(row, "g")) + " " + str(get(row, "d"))) or [""])[0]))
     return rows
 
 
-PDF_RE = re.compile(r"[ØОO0∅]\s*(\d{1,2})\s*([AАаa]\s?[IVХX\d]{1,4}\s?[CСcс]?)\s*,?\s*L\s*=\s*(\d{2,5})\s*(?:мм)?\s+(\d{1,4})\s+([\d]+[.,]?\d*)")
+PDF_RE = re.compile(r"[ØОO0∅]\s*(\d{1,3}(?:[.,]\d)?)\s*(" + CLS_ANY + r")\s*,?\s*L\s*=\s*(\d{2,5})\s*(?:мм)?\s+(\d{1,4})\s+([\d]+[.,]?\d*)")
+
+
+CONS_RE = re.compile(r"^\s*(?:Спецификаци\w*\s+(?:на\s+)?)?((?:Фундамент\w*|Фм|Ф|Колонн\w*|К|Пилон\w*|Пл|Плит\w*(?:\s+перекрыти\w*|\s+покрыти\w*)?|Пм|Пп|Стен\w*|Ст|Балк\w*|Б|Ригел\w*|Р|Ростверк\w*|Лестниц\w*|ЛМ|Диафрагм\w*|Ядр\w*|Парапет\w*|Сва\w*|См|Каркас\w*|Кр|Сетк\w*|С)\s?-?[А-ЯA-Z]{0,3}\s?\d+(?:[.,]\d+)?[а-яa-z]?(?:\s?\(\S+\))?)\s*$", re.I)
+SKIP_RE = re.compile(r"^\s*(итого|всего|ведомость\s+расхода|врс\b|детали\s*$|сборочные\s+единицы\s*$|материалы\s*$|документаци|стандартные\s+изделия\s*$|прочие\s+изделия\s*$|поз\.?\s+обознач)", re.I)
+SPDS_RE = re.compile(r"[ØО∅⌀]\s*(\d{1,3}(?:[.,]\d)?)\s*(" + CLS_ANY + r")?[^\n]*?L\s*(?:ср)?\s*=\s*(\d{2,5})(?:\s*(?:\.\.\.|…|-|÷)\s*(\d{2,5}))?\s*(?:мм)?[\s,;]+(\d{1,5}(?:[.,]\d+)?)(?:\s*(?:шт|м\.?п\.?|п\.?м\.?|м)\.?)?(?:[\s;]+(\d+(?:[.,]\d+)?))?", re.I)
+LAST_AUDIT = {"skip": [], "cons": [], "mode": "", "pages": 0, "sheets": []}
+
+
+def cons_header(line):
+    m = CONS_RE.match(str(line or "").strip())
+    return m.group(1).strip() if m else ""
+
+
+def _skip_reason(line):
+    l = line.strip().lower()
+    if l.startswith(("итого", "всего")): return "строка итогов"
+    if "ведомость расхода" in l or re.match(r"^врс\b", l): return "ведомость расхода стали (ВРС)"
+    if "поз" in l and "обознач" in l: return "строка заголовков"
+    return "заголовок раздела СПДС"
+
+
+def spds_lines_to_rows(lines, sheet="", note="из текста — проверить"):
+    """Разбор строк СПДС КЖ (ГОСТ 21.501-2018): заголовки конструкций наследуются строками ниже,
+    итоги/ВРС/разделы пропускаются с причиной, ГОСТ берётся из строки, переменная длина помечается."""
+    rows = []; cur = ""
+    for raw in lines:
+        line = re.sub(r"\s+", " ", str(raw or "")).strip()
+        if not line: continue
+        h = cons_header(line)
+        if h: cur = h
+        if h and h not in LAST_AUDIT["cons"]: LAST_AUDIT["cons"].append(h)
+        if h: continue
+        if SKIP_RE.match(line):
+            LAST_AUDIT["skip"].append((sheet, line[:80], _skip_reason(line))); continue
+        m = SPDS_RE.search(line)
+        if not m: continue
+        pos = ""
+        pm = re.match(r"^(?:поз\.?\s*)?(\d{1,3}[а-я]?)\s", line, re.I)
+        if pm: pos = pm.group(1)
+        pm2 = re.search(r"поз\.?\s*(\d{1,3}[а-я]?)", line, re.I)
+        if pm2: pos = pm2.group(1)
+        unit = "пог.м" if re.search(r"\d\s*(м\.?п|п\.?м|пог)", line[m.start(5):], re.I) else "шт"
+        nt = note
+        L = num(m.group(3))
+        if m.group(4):
+            L = (num(m.group(3)) + num(m.group(4))) / 2.0
+            nt += "; переменная длина L=%s…%s — принята средняя, уточните" % (m.group(3), m.group(4))
+        elif re.search(r"L\s*ср", line, re.I): nt += "; Lср — переменная длина"
+        g = GOST_RE.search(line)
+        rows.append(Row(sheet, cur, 1, pos or len(rows) + 1, num(m.group(1)), m.group(2) or "", L,
+                        num(m.group(5)), num(m.group(6) or 0), unit, nt, g.group(0) if g else ""))
+    return rows
 
 
 def read_pdf(path, pages=None):
@@ -247,8 +393,21 @@ def read_pdf(path, pages=None):
             el = m.group(1) if m else ""
             for ln in t.splitlines():
                 for mm in PDF_RE.finditer(ln):
-                    rows.append(Row("стр.%d" % pn, el, 1, len(rows) + 1, int(mm.group(1)), mm.group(2),
+                    rows.append(Row("стр.%d" % pn, el, 1, len(rows) + 1, num(mm.group(1)), mm.group(2),
                                     int(mm.group(3)), int(mm.group(4)), num(mm.group(5)), "шт", "из PDF — проверить"))
+    if not rows:
+        LAST_AUDIT["mode"] = "PDF: разбор строк СПДС"
+        with pdfplumber.open(path) as pdf:
+            for pn, pg in enumerate(pdf.pages, 1):
+                if pages and pn not in pages: continue
+                rows += spds_lines_to_rows((pg.extract_text() or "").splitlines(), "стр.%d" % pn, "из PDF — проверить")
+    if not rows and seen_text:
+        try:
+            with pdfplumber.open(path) as pdf:
+                txt = "\n".join((pg.extract_text() or "") for pn, pg in enumerate(pdf.pages, 1) if not pages or pn in pages)
+            rows = parse_ocr_text(txt, sheet="PDF текст")
+        except Exception:
+            rows = []
     if not rows:
         raise ValueError("В PDF не найдено строк вида «Ø12А500С, L=2750 мм  13  2.45» "
                          + ("(текстовый слой есть, но формат другой)." if seen_text else "(PDF — скан без текстового слоя; используйте Excel)."))
@@ -257,14 +416,28 @@ def read_pdf(path, pages=None):
 
 def load_any(path):
     ext = os.path.splitext(path)[1].lower()
-    if ext in (".xlsx", ".xlsm"): return read_xlsx(path)
+    LAST_AUDIT.update(skip=[], cons=[], mode="", pages=0, sheets=[])
+    if ext in (".xlsx", ".xlsm"):
+        try:
+            rows = read_xlsx(path); LAST_AUDIT["mode"] = "Excel: таблица по заголовкам"; return rows
+        except ValueError:
+            import openpyxl
+            wb = openpyxl.load_workbook(path, data_only=True); rows = []
+            for name in wb.sheetnames:
+                lines = ["  ".join(str(x) for x in r if x not in (None, "")) for r in wb[name].iter_rows(values_only=True)]
+                got = spds_lines_to_rows(lines, name, "из текста строки Excel — проверить")
+                if got: LAST_AUDIT["sheets"].append(name); rows += got
+            if rows: LAST_AUDIT["mode"] = "Excel: разбор строк СПДС"; return rows
+            raise
     if ext in (".csv", ".txt"): return read_csv(path)
     if ext == ".pdf":
         try:
             return read_pdf(path)
         except ValueError:
             if not _pdf_has_text(path): return read_image(path)   # скан без текстового слоя → OCR
-            raise
+            print("В текстовом слое PDF спецификация не найдена — запускаю распознавание страниц как изображений (OCR)…")
+            LAST_AUDIT["mode"] = "PDF: OCR страниц (текстовый слой без спецификации)"
+            return read_image(path)
     if ext in IMAGE_EXT: return read_image(path)
     raise ValueError("Неизвестный формат: " + ext)
 
@@ -887,7 +1060,7 @@ def pattern_stats(items, stock, kerf):
     raise ValueError("Детали не помещаются на хлыст: %s" % (items,))
 
 
-def calc(rows, stock=11700, kerf=5, thr=1000, lap_factor=0, merge_a500=False, tlimit=3.0, algo="auto"):
+def calc(rows, stock=11700, kerf=5, thr=1000, lap_factor=0, merge_a500=False, tlimit=3.0, algo="auto", split=False):
     """Рассчитывает BFD и DP по группам; auto выбирает меньше хлыстов, затем меньше лома."""
     if stock <= 0: raise ValueError("Длина хлыста должна быть больше нуля")
     if kerf < 0 or thr < 0 or tlimit < 0 or tlimit > 3.0:
@@ -902,7 +1075,8 @@ def calc(rows, stock=11700, kerf=5, thr=1000, lap_factor=0, merge_a500=False, tl
             raise ValueError("Строка %s поз.%s: диаметр, длина, количества должны быть больше нуля" % (row.element, row.pos))
         cls = row.cls
         if merge_a500 and cls in ("А500", "А500С"): cls = "А500С"
-        group = groups.setdefault((row.diam, cls), dict(rows=[], need=Counter(), seg=Counter(), splices=0, long=[]))
+        cons = (row.element or row.sheet or "—") if split else ""
+        group = groups.setdefault((cons, row.diam, cls), dict(rows=[], need=Counter(), seg=Counter(), splices=0, long=[]))
         group["rows"].append(row)
         total = int(row.qty * row.n_elem)
         group["need"][int(row.length)] += total
@@ -912,15 +1086,15 @@ def calc(rows, stock=11700, kerf=5, thr=1000, lap_factor=0, merge_a500=False, tl
             group["splices"] += (len(segments) - 1) * total
             group["long"].append("%s поз.%s: L=%d > хлыст %d, стыков на деталь: %d" %
                                  (row.element, row.pos, row.length, stock, len(segments) - 1))
-        if row.length > 0 and row.mass_unit > 0 and row.diam in KGM:
-            calculated = row.length / 1000.0 * KGM[row.diam]
-            if abs(calculated - row.mass_unit) / row.mass_unit > 0.03:
-                warnings.append("%s поз.%s Ø%d L=%d: масса ед. по спецификации %.2f кг, по L×кг/м = %.2f кг (расхождение %+.0f%%)" %
+        if row.length > 0 and row.mass_unit > 0 and not COMPOSITE_RE.match(row.cls or ""):
+            calculated = row.length / 1000.0 * kgm_steel(row.diam)
+            if abs(calculated - row.mass_unit) / row.mass_unit > 0.05:
+                warnings.append("%s поз.%s Ø%s L=%d: масса ед. по спецификации %.2f кг, по L×кг/м = %.2f кг (расхождение %+.0f%%, допуск 5%%) — проверьте Ø/длину" %
                                 (row.element, row.pos, row.diam, row.length, row.mass_unit, calculated,
                                  (calculated - row.mass_unit) / row.mass_unit * 100))
     result_groups = []
     packer = Packer(stock, kerf, thr)
-    for (diameter, steel), group in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1])):
+    for (cons, diameter, steel), group in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1], item[0][2])):
         pieces = _expand_counter(group["seg"])
         bfd_bins = packer.bfd(pieces)
         deadline = time.perf_counter() + tlimit
@@ -946,16 +1120,73 @@ def calc(rows, stock=11700, kerf=5, thr=1000, lap_factor=0, merge_a500=False, tl
                                  remnant=remnant, useful=remnant >= thr))
         lower_bound = int(math.ceil(sum((length + kerf) * count for length, count in group["seg"].items()) /
                                     float(stock + kerf)))
-        result_groups.append(dict(diam=diameter, cls=steel, rows=group["rows"], need=group["need"],
+        grows = group["rows"]; comp = COMPOSITE_RE.match(steel or "")
+        if comp:
+            km = [row_kgm(x) for x in grows]; kg_ = sum(km) / len(km); ksrc = "из файла / справочно (ГОСТ 31938-2022)"
+        else:
+            kg_ = kgm_steel(diameter); ksrc = "таблица ГОСТ" if round(float(diameter), 1) in _KGM_TABLE else "формула 0.006165375·d²"
+        fg = next((x.gost for x in grows if getattr(x, "gost", "")), "")
+        result_groups.append(dict(cons=cons, kgm=kg_, kgm_src=ksrc, gost=gost_for(steel, fg), diam=diameter, cls=steel, rows=group["rows"], need=group["need"],
                                   seg=group["seg"], splices=group["splices"], long=group["long"],
                                   patterns=patterns, bars=len(selected_bins), lb=lower_bound,
                                   selected_algo=selected_name, comparison=dict(bfd=bfd_stats, dp=dp_stats)))
     params = dict(stock=stock, kerf=kerf, thr=thr, lap_factor=lap_factor, merge_a500=merge_a500,
-                  tlimit=tlimit, algo=algo)
+                  tlimit=tlimit, algo=algo, split=split)
     result = dict(groups=result_groups, pog=pog, warnings=warnings, params=params, algorithm=algo)
+    result["breakdown"] = breakdown(result)
     result["checks"] = verify(result)
     result["comparison_total"] = comparison_totals(result)
     return result
+
+
+def breakdown(res):
+    """Разбивка: Конструкция × Ø × Марка — шт, длина нетто, масса нетто, доля заказа и закупка (пропорционально)."""
+    P = res["params"]; out = []
+    for g in res["groups"]:
+        acc = OrderedDict()
+        for x in g["rows"]:
+            k = x.element or x.sheet or "—"; a = acc.setdefault(k, [0, 0.0])
+            n = int(x.qty * x.n_elem); a[0] += n; a[1] += n * x.length / 1000.0
+        tot = sum(v[1] for v in acc.values()) or 1.0
+        buy = g["bars"] * P["stock"] / 1000.0 * g["kgm"]
+        for k, (n, ln) in acc.items():
+            out.append(dict(cons=k, diam=g["diam"], cls=g["cls"], gost=g["gost"], kgm=g["kgm"], pieces=n, len=ln,
+                            net=ln * g["kgm"], share=ln / tot, buy=buy * ln / tot, bars=g["bars"] * ln / tot))
+    out.sort(key=lambda b: (b["cons"], float(b["diam"]), b["cls"]))
+    return out
+
+
+def glabel(g):
+    return ("%s · " % g["cons"] if g.get("cons") else "") + "Ø%s %s" % (g["diam"], g["cls"])
+
+
+def import_audit(rows, path=""):
+    """Протокол импорта: режим, листы/страницы, конструкции, позиции, ГОСТ, пропуски и замечания."""
+    out = ["ПРОТОКОЛ ИМПОРТА" + (": " + os.path.basename(path) if path else "")]
+    if LAST_AUDIT.get("mode"): out.append("  Режим: " + LAST_AUDIT["mode"])
+    if LAST_AUDIT.get("sheets"): out.append("  Листы: " + ", ".join(LAST_AUDIT["sheets"]))
+    cons = list(OrderedDict.fromkeys(r.element or r.sheet or "—" for r in rows))
+    out.append("  Конструкций %d: %s" % (len(cons), ", ".join(cons[:30])))
+    out.append("  Позиций %d" % len(rows))
+    by = OrderedDict()
+    for r in rows: by.setdefault((r.diam, r.cls), set()).add(gost_for(r.cls, r.gost))
+    for (d, c), gs in sorted(by.items(), key=lambda k: (float(k[0][0]), k[0][1])):
+        out.append("    Ø%s %-10s %.3f кг/м  %s" % (d, c or "—", row_kgm(Row(diam=d, cls=c)), "; ".join(sorted(x for x in gs if x)) or "ГОСТ не определён"))
+    for sh, line, why in LAST_AUDIT.get("skip", []):
+        out.append("  Пропущено [%s]: «%s» — %s" % (sh, line, why))
+    for r in rows:
+        w = []
+        if round(float(r.diam), 1) not in _KGM_TABLE: w.append("нестандартный Ø%s — масса по формуле" % r.diam)
+        if not r.cls: w.append("марка не указана")
+        elif not gost_for(r.cls, r.gost): w.append("марка «%s» не найдена в справочнике" % r.cls)
+        if r.unit == "шт" and r.mass_unit > 0 and r.length > 0 and not COMPOSITE_RE.match(r.cls):
+            mg = kgm_steel(r.diam) * r.length / 1000.0
+            if abs(r.mass_unit - mg) / mg > 0.05:
+                w.append("масса ед. %s кг ≠ ГОСТ %.3f кг (Ø%s, L=%d): %+.0f%%" % (r.mass_unit, mg, r.diam, r.length, (r.mass_unit - mg) / mg * 100))
+        if "переменная" in r.note or "Lср" in r.note: w.append("переменная длина")
+        if r.unit == "пог.м": w.append("погонные метры")
+        if w: out.append("  ⚠ поз.%s %s: %s" % (r.pos, r.element or r.sheet, "; ".join(w)))
+    return "\n".join(out)
 
 
 def _expand_counter(counter):
@@ -999,14 +1230,14 @@ def comparison_totals(res):
         totals[name]["waste_pct"] = (totals[name]["kerf"] + totals[name]["scrap"]) / float(denom) * 100 if denom else 0
         totals[name]["useful_pct"] = totals[name]["useful"] / float(denom) * 100 if denom else 0
         totals[name]["mass_kg"] = sum(group["comparison"][name]["bars"] * params["stock"] / 1000.0 *
-                                      KGM.get(group["diam"], 0) for group in res["groups"])
+                                      _gkgm(group) for group in res["groups"])
     totals["bars_saved"] = totals["bfd"]["bars"] - totals["dp"]["bars"]
     totals["kg_saved"] = sum((group["comparison"]["bfd"]["bars"] - group["comparison"]["dp"]["bars"]) *
-                             params["stock"] / 1000.0 * KGM.get(group["diam"], 0) for group in res["groups"])
+                             params["stock"] / 1000.0 * _gkgm(group) for group in res["groups"])
     totals["selected_bars_saved"] = sum(group["comparison"]["bfd"]["bars"] - group["bars"]
                                         for group in res["groups"])
     totals["selected_kg_saved"] = sum((group["comparison"]["bfd"]["bars"] - group["bars"]) *
-                                      params["stock"] / 1000.0 * KGM.get(group["diam"], 0)
+                                      params["stock"] / 1000.0 * _gkgm(group)
                                       for group in res["groups"])
     return totals
 
@@ -1021,7 +1252,7 @@ def metrics(g, P):
     exact_hits = sum(p["count"] for p in g["patterns"] if p.get("exact", False))
     stock_len = g["bars"] * length
     need_len = sum(item_length * count for item_length, count in g["need"].items())
-    kgm = KGM.get(g["diam"], 0)
+    kgm = _gkgm(g)
     mass_spec = sum(row.qty * row.n_elem * row.mass_unit for row in g["rows"])
     return dict(cut=cut, kerf=kerf, useful=useful, scrap=scrap, n_use=useful_count, exact_hits=exact_hits,
                 stock_len=stock_len, need_len=need_len, mass_theory=need_len / 1000.0 * kgm,
@@ -1128,7 +1359,7 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
         header(ws, r, ["Ø, мм", "Класс", "Элемент", "Поз.", "Пог. м на 1 элемент", "Элементов", "Всего пог. м", "Масса теор., кг", "Хлыстов ≈ (округл. вверх)"]); r += 1
         for p in res["pog"]:
             tm = p.qty * p.n_elem
-            put(ws, r, [p.diam, p.cls, p.element, p.pos, p.qty, p.n_elem, tm, tm * KGM.get(p.diam, 0), math.ceil(tm * 1000.0 / P["stock"])], [None] * 4 + ["0.00", "0", "0.00", "0.0", "0"]); r += 1
+            put(ws, r, [p.diam, p.cls, p.element, p.pos, p.qty, p.n_elem, tm, tm * row_kgm(p), math.ceil(tm * 1000.0 / P["stock"])], [None] * 4 + ["0.00", "0", "0.00", "0.0", "0"]); r += 1
     widths(ws, [8, 9, 10, 13, 13, 12, 13, 15, 10, 12, 12, 12, 10, 12, 12, 10, 12, 11, 13, 11, 12]); ws.freeze_panes = "C6"
 
     # ---- Сравнение алгоритмов на листе «Сводка»
@@ -1143,7 +1374,7 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
         bfd = group["comparison"]["bfd"]
         dp = group["comparison"]["dp"]
         delta = bfd["bars"] - dp["bars"]
-        delta_kg = delta * P["stock"] / 1000.0 * KGM.get(group["diam"], 0)
+        delta_kg = delta * P["stock"] / 1000.0 * _gkgm(group)
         put(ws, r, [group["diam"], group["cls"], bfd["bars"], bfd["waste_pct"], bfd["useful_pct"],
                     dp["bars"], dp["waste_pct"], dp["useful_pct"], delta, delta_kg],
             [None, None, "#,##0", "0.00", "0.00", "#,##0", "0.00", "0.00", "#,##0", "#,##0.0"])
@@ -1160,7 +1391,7 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
     header(wc, 1, ["Ø, мм", "Класс", "№ схемы", "Хлыстов по схеме, шт.", "Схема раскроя (мм; N×L = N деталей длиной L)", "Деталей в хлысте", "Резов", "Остаток, мм", "Тип остатка", "Использование хлыста, %", "Комментарий"])
     r = 2
     for g in res["groups"]:
-        wc.cell(r, 1, "Ø%d %s — хлыстов %d, длина хлыста %d мм" % (g["diam"], g["cls"], g["bars"], P["stock"])).font = Font(bold=True)
+        wc.cell(r, 1, "Ø%s %s — хлыстов %d, длина хлыста %d мм" % (g["diam"], g["cls"], g["bars"], P["stock"])).font = Font(bold=True)
         for i in range(1, 12): wc.cell(r, i).fill = gfill
         r += 1
         for i, p in enumerate(g["patterns"], 1):
@@ -1183,15 +1414,15 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
         for p in g["patterns"]:
             if p["useful"] and p["remnant"] > 0: cnt[p["remnant"]] += p["count"]
         for ln in sorted(cnt, reverse=True):
-            tl += ln * cnt[ln]; tm_ += ln * cnt[ln] / 1000.0 * KGM.get(g["diam"], 0)
-            put(wr, r, [g["diam"], g["cls"], ln, cnt[ln], ln * cnt[ln] / 1000.0, ln * cnt[ln] / 1000.0 * KGM.get(g["diam"], 0), "остаток раскроя, ≥ %d мм" % P["thr"]], [None, None, "0", "0", "0.00", "0.0", None]); r += 1
+            tl += ln * cnt[ln]; tm_ += ln * cnt[ln] / 1000.0 * _gkgm(g)
+            put(wr, r, [g["diam"], g["cls"], ln, cnt[ln], ln * cnt[ln] / 1000.0, ln * cnt[ln] / 1000.0 * _gkgm(g), "остаток раскроя, ≥ %d мм" % P["thr"]], [None, None, "0", "0", "0.00", "0.0", None]); r += 1
     put(wr, r, ["ИТОГО", "", "", "", tl / 1000.0, tm_, ""], [None, None, None, None, "0.00", "0.0", None], gfill, True)
     r += 2; wr.cell(r, 1, "Лом (остатки < %d мм) по группам:" % P["thr"]).font = Font(bold=True); r += 1
     header(wr, r, ["Ø, мм", "Класс", "Лом, шт.", "Лом, м", "Масса, кг"]); r += 1
     for g in res["groups"]:
         n = sum(p["count"] for p in g["patterns"] if not p["useful"] and p["remnant"] > 0)
         m = metrics(g, P)
-        put(wr, r, [g["diam"], g["cls"], n, m["scrap"] / 1000.0, m["scrap"] / 1000.0 * KGM.get(g["diam"], 0)], [None, None, "0", "0.00", "0.0"]); r += 1
+        put(wr, r, [g["diam"], g["cls"], n, m["scrap"] / 1000.0, m["scrap"] / 1000.0 * _gkgm(g)], [None, None, "0", "0.00", "0.0"]); r += 1
     widths(wr, [8, 9, 18, 16, 12, 12, 34])
 
     # ---- Исходная спецификация
@@ -1199,10 +1430,10 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
     header(wsrc, 1, HEADERS + ["Всего шт. (× элементов)", "Всего длина, м", "Масса по спец., кг", "Масса по L×кг/м, кг", "Контроль массы ед."])
     r = 2
     for x in rows:
-        if x.unit == "пог.м": tl_m = x.qty * x.n_elem; tcalc = tl_m * KGM.get(x.diam, 0); tn = ""; chk = "пог.м"
+        if x.unit == "пог.м": tl_m = x.qty * x.n_elem; tcalc = tl_m * row_kgm(x); tn = ""; chk = "пог.м"
         else:
-            tn = x.qty * x.n_elem; tl_m = tn * x.length / 1000.0; tcalc = tl_m * KGM.get(x.diam, 0)
-            cm = x.length / 1000.0 * KGM.get(x.diam, 0)
+            tn = x.qty * x.n_elem; tl_m = tn * x.length / 1000.0; tcalc = tl_m * row_kgm(x)
+            cm = x.length / 1000.0 * row_kgm(x)
             chk = "ок" if x.mass_unit and abs(cm - x.mass_unit) / x.mass_unit <= 0.03 else ("РАСХОЖДЕНИЕ: по L %.2f кг" % cm if x.mass_unit else "нет массы")
         put(wsrc, r, x.as_list() + [tn, tl_m, (x.qty * x.n_elem * x.mass_unit) if x.mass_unit else "", tcalc, chk], [None] * 6 + ["0", "0", "0.00", None, None, None] + ["#,##0", "0.00", "0.0", "0.0"])
         if chk.startswith("РАСХ"): wsrc.cell(r, 16).fill = warnfill
@@ -1225,7 +1456,7 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
     if any(g["long"] for g in res["groups"]):
         r += 1; wp.cell(r, 1, "Детали длиннее хлыста (стык/нахлёст):").font = Font(bold=True); r += 1
         for g in res["groups"]:
-            for t in g["long"]: wp.cell(r, 1, "Ø%d %s: %s" % (g["diam"], g["cls"], t)); r += 1
+            for t in g["long"]: wp.cell(r, 1, "Ø%s %s: %s" % (g["diam"], g["cls"], t)); r += 1
     if notes:
         r += 1; wp.cell(r, 1, "Источник и состав выборки:").font = Font(bold=True); r += 1
         for t in notes: wp.cell(r, 1, t).alignment = Alignment(wrap_text=True, vertical="top"); wp.row_dimensions[r].height = 15 * (1 + len(t) // 140); r += 1
@@ -1245,7 +1476,7 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
     rr = 5
     for group in res["groups"]:
         m = metrics(group, P)
-        kgm = KGM.get(group["diam"], 0)
+        kgm = _gkgm(group)
         project_len = m["need_len"] / 1000.0
         project_mass = _spec_mass_kg(group["rows"], group["diam"]) / 1000.0
         purchase_len = m["stock_len"] / 1000.0
@@ -1299,7 +1530,7 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
         gross_len = m["stock_len"]
         reserve_pct = (gross_len - project_len) / float(project_len) * 100 if project_len else 0
         grade = group["cls"] or "класс не указан"
-        name = "Прокат арматурный Ø%d %s ГОСТ 34028-2016" % (group["diam"], grade)
+        name = "Прокат арматурный %s %s" % (glabel(group) if group.get("cons") else "Ø%s %s" % (group["diam"], grade), group.get("gost") or gost_for(grade))
         mass_t = m["mass_stock"] / 1000.0
         vals = [index, name, group["diam"], group["cls"], P["stock"] / 1000.0, group["bars"],
                 gross_len / 1000.0, m["mass_stock"], mass_t, reserve_pct, ""]
@@ -1332,6 +1563,29 @@ def export_xlsx(res, rows, path, title="Раскрой арматуры", notes=
         s.page_setup.orientation = "landscape"; s.page_setup.fitToWidth = 1; s.page_setup.fitToHeight = 0
         s.sheet_properties.pageSetUpPr.fitToPage = True
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    wk = wb.create_sheet("По конструкциям")
+    header(wk, 1, ["Конструкция", "Диаметр, мм", "Марка", "ГОСТ", "кг/м", "Деталей, шт", "Длина нетто, м", "Масса нетто, кг", "Доля заказа Ø/марки", "К закупке, кг", "Хлыстов (доля)"])
+    r = 2; cur = None; sub = [0, 0.0, 0.0, 0.0]; tot = [0, 0.0, 0.0, 0.0]
+    for b in res.get("breakdown", []) + [None]:
+        if cur is not None and (b is None or b["cons"] != cur):
+            put(wk, r, ["Итого " + cur, "", "", "", "", sub[0], sub[1], sub[2], "", sub[3]], [None] * 5 + ["0", "0.00", "0.0", None, "0.0"], gfill, True); r += 1
+            sub = [0, 0.0, 0.0, 0.0]
+        if b is None: break
+        cur = b["cons"]
+        put(wk, r, [b["cons"], b["diam"], b["cls"], b["gost"], b["kgm"], b["pieces"], b["len"], b["net"], b["share"], b["buy"], b["bars"]],
+            [None, None, None, None, "0.000", "0", "0.00", "0.0", "0.0%", "0.0", "0.00"]); r += 1
+        for i, k in enumerate(("pieces", "len", "net", "buy")): sub[i] += b[k]; tot[i] += b[k]
+    put(wk, r, ["ИТОГО по объекту", "", "", "", "", tot[0], tot[1], tot[2], "", tot[3]], [None] * 5 + ["0", "0.00", "0.0", None, "0.0"], okfill, True)
+    widths(wk, [26, 10, 12, 30, 8, 11, 14, 14, 12, 13, 12])
+    wg = wb.create_sheet("ГОСТ")
+    header(wg, 1, ["Диаметр", "Марка", "ГОСТ (применён)", "кг/м", "Источник массы"])
+    r = 2
+    for g in res["groups"]:
+        put(wg, r, [g["diam"], g["cls"], g["gost"], g["kgm"], g["kgm_src"]], [None, None, None, "0.000", None]); r += 1
+    r += 1; wg.cell(r, 1, "Справочник ГОСТ").font = Font(bold=True); r += 1
+    for code, name, scope in GOST_REF:
+        put(wg, r, [code, name, scope]); r += 1
+    widths(wg, [30, 44, 90, 9, 30])
     wb.save(path)
     return path
 
@@ -1358,12 +1612,12 @@ def summary_text(res):
     lines.append("Алгоритм: " + labels.get(P.get("algo", "auto"), P.get("algo", "auto")))
     for g in res["groups"]:
         m = metrics(g, P); tb += g["bars"]; tl += m["stock_len"]; tk += m["kerf"]; ts += m["scrap"]; tu += m["useful"]; tm += m["mass_stock"]
-        lines.append("Диам. %-2d %-6s хлыстов %4d (мин. %4d) | отход %.2f%% | деловой ост. %.2f%% (%d шт.) | лом %.1f м" %
+        lines.append("Диам. %-4s %-6s хлыстов %4d (мин. %4d) | отход %.2f%% | деловой ост. %.2f%% (%d шт.) | лом %.1f м" %
                      (g["diam"], g["cls"], g["bars"], g["lb"], m["waste_pct"], m["useful_pct"], m["n_use"], m["scrap"] / 1000.0))
         bfd = g["comparison"]["bfd"]; dp = g["comparison"]["dp"]
         lines.append("  BFD %d хлыстов / DP %d | отход %.2f%% / %.2f%% | экономия выбранного алгоритма: %d шт., %.1f кг" %
                      (bfd["bars"], dp["bars"], bfd["waste_pct"], dp["waste_pct"],
-                      bfd["bars"] - g["bars"], (bfd["bars"] - g["bars"]) * P["stock"] / 1000.0 * KGM.get(g["diam"], 0)))
+                      bfd["bars"] - g["bars"], (bfd["bars"] - g["bars"]) * P["stock"] / 1000.0 * _gkgm(g)))
     if tl:
         lines.append("ИТОГО хлыстов %d | нижняя граница %d | масса %.3f т" %
                      (tb, sum(g["lb"] for g in res["groups"]), tm / 1000.0))
@@ -1540,6 +1794,7 @@ def run_gui():
     v_tlimit = tk.StringVar(value="3")
     v_merge = tk.BooleanVar(value=False)
     v_algo = tk.StringVar(value="Авто (лучший результат)")
+    v_mode = tk.StringVar(value="Общий раскрой + разбивка по конструкциям")
     ttk.Label(step2, text="Длина хлыста, мм:").grid(row=0, column=0, padx=5, pady=7, sticky="e")
     ttk.Combobox(step2, textvariable=v_stock, values=("11700", "6000", "12000"), width=9).grid(row=0, column=1, padx=3)
     ttk.Label(step2, text="Рез, мм:").grid(row=0, column=2, padx=5, sticky="e")
@@ -1553,6 +1808,8 @@ def run_gui():
     ttk.Combobox(step2, textvariable=v_algo, state="readonly", width=42, values=(
         "Авто (лучший результат)", "От длинного к короткому (BFD)",
         "Оптимальные комбинации (DP-карты + обмены)")).grid(row=1, column=1, columnspan=3, padx=3, sticky="w")
+    ttk.Label(step2, text="Конструкции:").grid(row=2, column=0, padx=5, pady=5, sticky="e")
+    ttk.Combobox(step2, textvariable=v_mode, state="readonly", width=42, values=("Общий раскрой + разбивка по конструкциям", "Раздельно по конструкциям")).grid(row=2, column=1, columnspan=3, padx=3, sticky="w")
     ttk.Label(step2, text="Лимит на группу, с (не более 3):").grid(row=1, column=4, padx=5, sticky="e")
     ttk.Entry(step2, textvariable=v_tlimit, width=8).grid(row=1, column=5, padx=3, sticky="w")
 
@@ -1574,7 +1831,8 @@ def run_gui():
             if tlimit < 0 or tlimit > 3: raise ValueError("Лимит времени на группу должен быть от 0 до 3 секунд")
             kerf_value = kerf_int(num(v_kerf.get(), -1), lambda m: messagebox.showwarning("Рез", m))
             result = calc(rows, int(num(v_stock.get())), kerf_value, int(num(v_thr.get())),
-                          num(v_lap.get()), v_merge.get(), tlimit, algo_labels[v_algo.get()])
+                          num(v_lap.get()), v_merge.get(), tlimit, algo_labels[v_algo.get()],
+                          split=v_mode.get().startswith("Раздельно"))
             state["rows"] = rows
             state["res"] = result
             result_text.configure(text=summary_text(result))
@@ -1618,6 +1876,7 @@ def main():
     ap.add_argument("--merge-a500", action="store_true")
     ap.add_argument("--algo", choices=("auto", "bfd", "dp"), default="auto")
     ap.add_argument("--tlimit", type=float, default=3.0, help="лимит локального поиска на группу, 0–3 секунды")
+    ap.add_argument("--mode", choices=("joint", "split"), default="joint", help="joint — общий раскрой с разбивкой по конструкциям; split — раздельно по конструкциям")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--make-spec", help="сохранить спецификацию примера в .xlsx")
     ap.add_argument("--template", help="сохранить шаблон спецификации .xlsx")
@@ -1654,7 +1913,8 @@ def main():
         rows = load_any(args.input)
     args.kerf = kerf_int(args.kerf, print)
     notes = SAMPLE_NOTES if args.sample else ["Источник: " + args.input]
-    result = calc(rows, args.stock, args.kerf, args.threshold, args.lap, args.merge_a500, args.tlimit, args.algo)
+    if not args.sample: print(import_audit(rows, args.input))
+    result = calc(rows, args.stock, args.kerf, args.threshold, args.lap, args.merge_a500, args.tlimit, args.algo, split=args.mode == "split")
     print(summary_text(result))
     for check in result["checks"]: print(check["text"])
     if args.output:
