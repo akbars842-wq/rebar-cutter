@@ -5,7 +5,9 @@
 Расчёт из CLI: python rebar_cutter.py --input спецификация.xlsx --output раскрой.xlsx
 Пример:        python rebar_cutter.py --sample --output раскрой_пример.xlsx
 Самопроверка:  python rebar_cutter.py --selftest
-Только стандартная библиотека + openpyxl (+ pdfplumber для импорта PDF).
+Фото/скан:     python rebar_cutter.py --input фото.jpg --ocr-text распознано.txt --output раскрой.xlsx
+Только стандартная библиотека + openpyxl (+ pdfplumber для импорта PDF;
+Pillow + Tesseract OCR rus+eng (+ pytesseract, numpy, pillow-heif) для фото и сканов).
 """
 import sys, os, csv, math, re, time, argparse
 from itertools import combinations
@@ -257,8 +259,430 @@ def load_any(path):
     ext = os.path.splitext(path)[1].lower()
     if ext in (".xlsx", ".xlsm"): return read_xlsx(path)
     if ext in (".csv", ".txt"): return read_csv(path)
-    if ext == ".pdf": return read_pdf(path)
+    if ext == ".pdf":
+        try:
+            return read_pdf(path)
+        except ValueError:
+            if not _pdf_has_text(path): return read_image(path)   # скан без текстового слоя → OCR
+            raise
+    if ext in IMAGE_EXT: return read_image(path)
     raise ValueError("Неизвестный формат: " + ext)
+
+
+def kerf_int(kerf, warn=None):
+    """Ядро Python-версии считает в целых мм: дробный рез округляется ВВЕРХ (с запасом) с предупреждением."""
+    k = float(kerf)
+    if k < 0: raise ValueError("Рез не может быть отрицательным")
+    if abs(k - round(k)) < 1e-9: return int(round(k))
+    up = int(math.ceil(k))
+    if warn: warn("Рез %s мм округлён вверх до %d мм: Python-версия считает в целых миллиметрах (с запасом)." % (("%g" % k).replace(".", ","), up))
+    return up
+
+
+def ocr_preview_dialog(root, text, source, on_apply, get_current=lambda: []):
+    """Окно предпросмотра OCR: правка текста, «Переразобрать», замечания по строкам, применить/добавить."""
+    import tkinter as tk
+    from tkinter import ttk, messagebox
+    win = tk.Toplevel(root)
+    win.title("Распознанная спецификация — проверьте перед применением")
+    win.geometry("1100x720")
+    ttk.Label(win, text="Распознанный текст (можно поправить и нажать «Переразобрать текст»): " + os.path.basename(source)).pack(anchor="w", padx=8, pady=(8, 2))
+    txt = tk.Text(win, height=12, wrap="none", font=("Consolas", 10))
+    txt.pack(fill="both", padx=8)
+    txt.insert("1.0", text)
+    cols = ("Поз.", "Элемент", "Ø, мм", "Класс", "Длина, мм", "Кол-во", "Замечания")
+    tv = ttk.Treeview(win, columns=cols, show="headings", height=14)
+    for c, wd in zip(cols, (60, 110, 60, 90, 100, 80, 440)):
+        tv.heading(c, text=c); tv.column(c, width=wd, anchor="center")
+    tv.tag_configure("warn", background="#ffe2b8")
+    tv.pack(fill="both", expand=True, padx=8, pady=6)
+    info = ttk.Label(win, text="")
+    info.pack(anchor="w", padx=8)
+    state = {"rows": []}
+    def reparse():
+        rows = parse_ocr_text(txt.get("1.0", "end"), sheet="OCR " + os.path.basename(source))
+        state["rows"] = rows
+        tv.delete(*tv.get_children()); nw = 0
+        for r in rows:
+            w = ocr_warnings(r); nw += 1 if w else 0
+            tv.insert("", "end", values=[r.pos, r.element, r.diam, r.cls, r.length, r.qty, "; ".join(w)], tags=("warn",) if w else ())
+        info.configure(text="Распознано позиций: %d, с замечаниями: %d. Сверьте с исходным документом." % (len(rows), nw))
+        return rows
+    def apply(append):
+        rows = state["rows"]
+        if not rows:
+            messagebox.showwarning("OCR", "Нет распознанных позиций — поправьте текст и нажмите «Переразобрать текст».", parent=win)
+            return None
+        rows = (list(get_current()) + list(rows)) if append else list(rows)
+        on_apply(rows)
+        win.destroy()
+        return rows
+    bar = ttk.Frame(win)
+    bar.pack(fill="x", padx=8, pady=8)
+    ttk.Button(bar, text="Переразобрать текст", command=reparse).pack(side="left", padx=3)
+    ttk.Button(bar, text="Применить (заменить спецификацию)", command=lambda: apply(False)).pack(side="left", padx=3)
+    ttk.Button(bar, text="Добавить к текущей", command=lambda: apply(True)).pack(side="left", padx=3)
+    ttk.Button(bar, text="Отмена", command=win.destroy).pack(side="right", padx=3)
+    reparse()
+    return {"win": win, "text": txt, "tree": tv, "reparse": reparse, "apply": apply, "state": state, "info": info}
+
+
+# ------------------------------------------------------------------ импорт изображений и сканов (OCR)
+# Tesseract OCR (rus+eng). Путь к tesseract.exe ищется: переменная REBAR_TESSERACT, PATH,
+# C:\Program Files\Tesseract-OCR\tesseract.exe. Языковые данные: REBAR_TESSDATA или папка
+# tessdata рядом с программой (rus.traineddata + eng.traineddata), иначе — стандартная папка Tesseract.
+# Результат распознавания ВСЕГДА проверять в предпросмотре перед расчётом.
+OCR_STD = [6, 8, 10, 12, 14, 16, 18, 20, 22, 25, 28, 32, 36, 40]
+OCR_CLS = ["240", "300", "400", "500", "600"]
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_CLASS_RE = re.compile(r"^[АВ](240|300|400|500|600)[СВ]?$")
+
+
+def _rnd(x):
+    return int(math.floor(float(x) + 0.5))
+
+
+def _ocr_num(x):
+    try:
+        return float(str(x).replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+def ocr_fix_digits(t):
+    t = re.sub(r"[OоОoQ]", "0", str(t)); t = re.sub(r"[SЅs]", "5", t); t = re.sub(r"[Зз]", "3", t)
+    return re.sub(r"[Il|!]", "1", t.replace("б", "6"))
+
+
+def _canon_class(L, D, S):
+    d = ocr_fix_digits(D)
+    if d not in OCR_CLS: return None
+    return ("В" if re.search(r"[BВвb]", L) else "А") + d + (("С" if re.search(r"[CСcс]", S) else "В") if S else "")
+
+
+def ocr_norm_line(s):
+    """Нормализация строки OCR: Ø/Ф/d → Ø, классы А500С (лат./кир.), L=, мусорные символы."""
+    s = "" if s is None else str(s)
+    s = re.sub(r"[|¦\[\]{}]", " ", s); s = re.sub(r"[\u00a0\t]", " ", s); s = re.sub(r"[—–]", "-", s)
+    s = re.sub(r"[Øø⌀∅@]\s?(?=[0-9OоОЗIl])", "Ø", s)
+    s = re.sub(r"(^|[^A-Za-zА-Яа-яЁё0-9-])[Фф]\s?(?=[0-9OоЗ]{1,2}(?![0-9-]))", r"\1Ø", s)
+    s = re.sub(r"(^|[^A-Za-zА-Яа-яЁё0-9])[dD]\s?(?=[0-9]{1,2}(?![0-9]))", r"\1Ø", s)
+    s = re.sub(r"(Ø[0-9OоЗIl]{1,2})(?=[A-Za-zА-Яа-я])", r"\1 ", s)
+    s = re.sub(r"([AАaаBВ])[SЅ]\s?(?=[0-9OоО]{3}(?:[CСcсBВ]|\s|$))", r"\1", s)   # AS500C → A500C
+    s = re.sub(r"(\d)([AАBВ][0-9OоОЗS]{3})", r"\1 \2", s)
+    def cls(m):
+        c = _canon_class(m.group(2), m.group(3), m.group(4) or "")
+        return m.group(1) + " " + c + " " if c else m.group(0)
+    s = re.sub(r"(^|[^0-9A-Za-zА-Яа-яЁё])([AАaаBВ])\s?-?\s?([0-9OоОoSЅЗз]{3})\s?([CСcсBВ])?(?=$|[^0-9A-Za-zА-Яа-яЁё])", cls, s)
+    s = re.sub(r"(^|[^A-Za-zА-Яа-яЁё])[LlІ]\s*[=:]\s*", r"\1L=", s)
+    s = re.sub(r"(^|\s)[Il!](?=\s|$)", r"\1", s)
+    s = re.sub(r"(^|\s)[aа@](?=\d{1,2}(\s|$))", r"\1Ø", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def ocr_fix_diam(cell):
+    """Ячейка диаметра перед классом с ошибками OCR: G12/@20/012 → 12, 212/916/6012 → 12/16, 98 → 8."""
+    m = re.match(r"^[^\d\s]{0,2}(\d{1,4})$", ocr_fix_digits(str(cell).strip()))
+    if not m: return None
+    d = m.group(1)
+    for cand in (d, d[-2:], d[-1:]):
+        if cand and int(cand) in OCR_STD and (cand == d or len(d) > len(cand)): return int(cand)
+    return None
+
+
+def _ocr_tok(t):
+    r = _ocr_tok0(t); r["x"] = t
+    return r
+
+
+def _ocr_tok0(t):
+    x = re.sub(r"^[,;:]+|[,;:]+$", "", t)
+    m = re.match(r"^Ø([0-9OоОЗзIl]{1,2})$", x)
+    if m: return {"k": "d", "v": int(ocr_fix_digits(m.group(1)))}
+    m = re.match(r"^L=([0-9OоОЗз.,]+?)[.,]?(мм|mm|м|m)?$", x)
+    if m: return {"k": "L", "v": _ocr_num(ocr_fix_digits(m.group(1))), "u": "m" if m.group(2) in ("м", "m") else ""}
+    if _CLASS_RE.match(x): return {"k": "c", "v": x}
+    if re.match(r"^(мм|mm)\.?$", x, re.I): return {"k": "u", "v": "mm"}
+    if re.match(r"^(м|m)\.?$", x): return {"k": "u", "v": "m"}
+    if re.match(r"^шт\.?$", x, re.I): return {"k": "u", "v": "pcs"}
+    if re.search(r"[0-9]", x):
+        m = re.match(r"^([0-9OоОoЗзSIl.,]+?)(мм|mm|м|шт)?\.?$", x)
+        if m:
+            f = re.sub(r"[.,]$", "", ocr_fix_digits(m.group(1)))
+            if re.match(r"^\d+([.,]\d+)?$", f):
+                u = m.group(2)
+                return {"k": "n", "raw": f, "v": _ocr_num(f), "int": not re.search(r"[.,]", f),
+                        "u": "m" if u == "м" else "pcs" if u == "шт" else ("mm" if u else "")}
+    if re.match(r"^[А-ЯA-Z][А-Яа-яA-Za-z]{0,3}-?\d+(?:[.,]\d+)?[а-яa-z]?$", x): return {"k": "e", "v": x}
+    return {"k": "w", "v": x}
+
+
+def _ocr_parse_row(line, ctx):
+    T = [_ocr_tok(t) for t in line.split(" ") if t]
+    ci = next((i for i, t in enumerate(T) if t["k"] == "c"), -1)
+    di = next((i for i, t in enumerate(T) if t["k"] == "d" and t["v"] in OCR_STD), -1)
+    if di < 0: di = next((i for i, t in enumerate(T) if t["k"] == "d"), -1)
+    if di < 0 and ci > 0 and T[ci - 1]["k"] in ("n", "w", "e"):
+        fixed = ocr_fix_diam(T[ci - 1]["x"])   # Ø прочитан как лишний символ: 916 → 16, G12 → 12
+        if fixed is not None:
+            di = ci - 1; T[di] = {"k": "d", "v": fixed, "x": T[ci - 1]["x"]}
+    if di < 0: return None
+    nums = []; Lt = None
+    for i in range(di + 1, len(T)):
+        t = T[i]
+        if t["k"] == "L":
+            if not Lt: Lt = {"v": t["v"], "u": t["u"], "i": i}
+            continue
+        if t["k"] == "n":
+            u = t["u"]
+            if not u and i + 1 < len(T) and T[i + 1]["k"] == "u": u = T[i + 1]["v"]
+            nums.append({"v": t["v"], "int": t["int"], "u": u, "i": i})
+    length = qty = mass = 0
+    if Lt:
+        length = Lt["v"]
+        if Lt["u"] == "m" or (ctx["lenM"] and length < 100): length *= 1000
+        rest = [n for n in nums if n["i"] > Lt["i"]] or nums
+    else:
+        rest = list(nums)
+        if rest:
+            n0 = rest.pop(0); length = n0["v"]
+            if n0["u"] == "m" or (ctx["lenM"] and length < 100) or (not n0["int"] and length < 30): length *= 1000
+    qi = next((i for i, n in enumerate(rest) if n["int"] and n["u"] != "m"), -1)
+    if qi >= 0:
+        qty = rest[qi]["v"]
+        if qi + 1 < len(rest): mass = rest[qi + 1]["v"]
+    pos = el = ""
+    for i in range(di):
+        t = T[i]
+        if t["k"] == "n" and t["int"] and not pos and t["v"] < 10000: pos = str(int(t["v"]))
+        if t["k"] == "e": el = t["v"]
+    return dict(pos=pos, element=el, diam=int(T[di]["v"]), cls=T[ci]["v"] if ci >= 0 else "",
+                length=_rnd(length), qty=_rnd(qty), mass=mass)
+
+
+def ocr_warnings(row):
+    """Подозрительные строки для предпросмотра."""
+    w = []
+    if int(row.diam) not in OCR_STD: w.append("нестандартный диаметр Ø%s" % row.diam)
+    if float(row.length) > 12000: w.append("длина > 12000 мм")
+    if float(row.length) < 100: w.append("слишком малая длина")
+    if not float(row.qty) > 0: w.append("кол-во = 0")
+    if not row.cls: w.append("класс не распознан")
+    return w
+
+
+def parse_ocr_text(text, sheet="OCR"):
+    """Текст OCR → строки Row (устойчивый разбор: строки + табличный путь по табуляциям)."""
+    lines = text if isinstance(text, list) else str(text or "").splitlines()
+    ctx = {"lenM": False, "el": ""}; found = []
+    for raw in lines:
+        line = ocr_norm_line(raw)
+        if not line: continue
+        low = line.lower()
+        if "длин" in low: ctx["lenM"] = "мм" not in low and re.search(r"[\s,(]м(?![а-яa-z])", low) is not None
+        h = re.search(r"(спецификаци[а-я]*\s+на|элемент|марка)\s*[:№]?\s*([А-ЯA-Z][А-Яа-яA-Za-z]{0,3}-?\d+(?:[.,]\d+)?)", line, re.I)
+        r = _ocr_parse_row(line, ctx)
+        if r and r["length"] > 0:
+            if r["element"]: ctx["el"] = r["element"]
+            else: r["element"] = ctx["el"]
+            found.append(r)
+        elif h and not r:
+            ctx["el"] = h.group(2)
+    rows = [Row(sheet, r["element"], 1, r["pos"] or str(i + 1), r["diam"], r["cls"], r["length"], r["qty"],
+                r["mass"] or 0, "шт", "OCR — проверить") for i, r in enumerate(found)]
+    if any("\t" in str(l) for l in lines):
+        table = []
+        for l in lines:
+            c = str(l).split("\t")
+            for q in range(1, len(c)):
+                if _CLASS_RE.match(ocr_norm_line(c[q])):
+                    fx = ocr_fix_diam(c[q - 1])
+                    if fx is not None: c[q - 1] = str(fx)
+                    c[q] = ocr_norm_line(c[q])
+            table.append(c)
+        try:
+            trows = parse_table(table)
+        except Exception:
+            trows = []
+        good = lambda rs: sum(1 for r in rs if not ocr_warnings(r))
+        if good(trows) > good(rows):
+            for r in trows: r.note = "OCR — проверить"
+            rows = trows
+    return rows
+
+
+def find_tesseract():
+    import shutil
+    for c in (os.environ.get("REBAR_TESSERACT"), shutil.which("tesseract"),
+              r"C:\Program Files\Tesseract-OCR\tesseract.exe", r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+              os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Tesseract-OCR", "tesseract.exe"),
+              "/usr/bin/tesseract", "/usr/local/bin/tesseract", "/opt/homebrew/bin/tesseract"):
+        if c and os.path.isfile(c): return c
+    return None
+
+
+def find_tessdata(lang="rus+eng"):
+    need = [x + ".traineddata" for x in lang.split("+")]
+    for d in (os.environ.get("REBAR_TESSDATA"), os.path.join(_HERE, "tessdata")):
+        if d and all(os.path.isfile(os.path.join(d, n)) for n in need): return d
+    return None
+
+
+def _ocr_prep(img):
+    """Pillow: поворот по EXIF, белый фон, оттенки серого, масштаб, контраст, удаление линий таблицы."""
+    from PIL import Image, ImageOps, ImageFilter
+    try: img = ImageOps.exif_transpose(img)
+    except Exception: pass
+    if img.mode in ("RGBA", "LA", "P", "PA"):
+        img = img.convert("RGBA"); bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
+        img = Image.alpha_composite(bg, img)
+    g = img.convert("L")
+    w, h = g.size
+    scale = min(max(1800.0, min(3500.0, float(w))) / w, (8e6 / float(w * h)) ** 0.5)
+    if abs(scale - 1) > 0.05:
+        g = g.resize((max(1, _rnd(w * scale)), max(1, _rnd(h * scale))), Image.LANCZOS)
+    g = ImageOps.autocontrast(g, cutoff=2)
+    g = g.filter(ImageFilter.MedianFilter(3))
+    try:
+        import numpy as np
+        a = np.array(g); dark = a < 150; H, W = dark.shape
+        kill = np.zeros_like(dark)
+        for arr, L, out in ((dark, max(60, _rnd(W * 0.035)), kill), (dark.T, max(60, _rnd(H * 0.035)), kill.T)):
+            cs = np.concatenate([np.zeros((arr.shape[0], 1), np.int32), np.cumsum(arr, axis=1, dtype=np.int32)], axis=1)
+            if arr.shape[1] < L: continue
+            full = (cs[:, L:] - cs[:, :-L]) == L            # окно длиной L целиком тёмное
+            cf = np.concatenate([np.zeros((full.shape[0], 1), np.int32), np.cumsum(full, axis=1, dtype=np.int32)], axis=1)
+            idx = np.arange(arr.shape[1])
+            lo = np.clip(idx - L + 1, 0, full.shape[1]); hi = np.clip(idx + 1, 0, full.shape[1])
+            out |= (cf[:, hi] - cf[:, lo]) > 0
+        k = kill.copy()
+        k[1:, :] |= kill[:-1, :]; k[:-1, :] |= kill[1:, :]; k[:, 1:] |= kill[:, :-1]; k[:, :-1] |= kill[:, 1:]
+        a[k] = 255
+        g = Image.fromarray(a)
+    except ImportError:
+        pass
+    return g
+
+
+def _ocr_words_to_lines(data):
+    """TSV Tesseract → строки; большой промежуток между словами → табуляция (колонки таблицы)."""
+    groups = OrderedDict()
+    for i, txt in enumerate(data["text"]):
+        txt = str(txt or "").strip()
+        if not txt or int(float(data["conf"][i])) < 0: continue
+        key = (data["page_num"][i], data["block_num"][i], data["par_num"][i], data["line_num"][i])
+        groups.setdefault(key, []).append((int(data["left"][i]), int(data["width"][i]), int(data["height"][i]), txt))
+    lines = []
+    for words in groups.values():
+        words.sort()
+        hgt = sorted(w[2] for w in words)[len(words) // 2] or 10
+        out = words[0][3]
+        for prev, cur in zip(words, words[1:]):
+            gap = cur[0] - (prev[0] + prev[1])
+            out += ("\t" if gap > max(1.5 * hgt, 25) else " ") + cur[3]
+        lines.append(out)
+    return lines
+
+
+def ocr_image(img, lang="rus+eng"):
+    """Распознаёт одно изображение PIL; возвращает список строк."""
+    exe = find_tesseract()
+    if not exe:
+        raise ValueError("Не найден Tesseract OCR. Установите его (https://github.com/UB-Mannheim/tesseract/wiki) "
+                         "или укажите путь к tesseract.exe в переменной REBAR_TESSERACT.")
+    tessdata = find_tessdata(lang)
+    if tessdata is None and "rus" in lang:
+        import subprocess
+        langs = subprocess.run([exe, "--list-langs"], capture_output=True, text=True, errors="replace").stdout
+        if "rus" not in langs.split():
+            raise ValueError("Нет русского языка для Tesseract. Положите rus.traineddata и eng.traineddata в папку "
+                             + os.path.join(_HERE, "tessdata") + " (из github.com/tesseract-ocr/tessdata).")
+    prepared = _ocr_prep(img)
+    args = ["--psm", "6", "-c", "preserve_interword_spaces=1"]
+    try:
+        import pytesseract
+        pytesseract.pytesseract.tesseract_cmd = exe
+        if tessdata: os.environ["TESSDATA_PREFIX"] = tessdata   # путь с пробелами/кириллицей — без кавычек в config
+        data = pytesseract.image_to_data(prepared, lang=lang, config=" ".join(args), output_type=pytesseract.Output.DICT)
+    except ImportError:
+        import subprocess, tempfile
+        fd, tmp = tempfile.mkstemp(suffix=".png"); os.close(fd)
+        try:
+            prepared.save(tmp)
+            cmd = [exe, tmp, "stdout", "-l", lang] + (["--tessdata-dir", tessdata] if tessdata else []) + args + ["tsv"]
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if p.returncode != 0: raise ValueError("Tesseract завершился с ошибкой: " + p.stderr.strip()[-400:])
+        finally:
+            os.remove(tmp)
+        rows = list(csv.reader(p.stdout.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE))
+        hdr = rows[0]; data = {k: [] for k in hdr}
+        for r in rows[1:]:
+            r = r + [""] * (len(hdr) - len(r))
+            for k, v in zip(hdr, r): data[k].append(v)
+    return _ocr_words_to_lines(data)
+
+
+def open_image_pages(path):
+    """Все страницы изображения (TIFF — многостраничный; HEIC/HEIF — при установленном pillow-heif)."""
+    from PIL import Image, ImageSequence
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".heic", ".heif"):
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            raise ValueError("Для фото HEIC/HEIF с iPhone нужен пакет pillow-heif: pip install pillow-heif. "
+                             "Или сохраните фото как JPEG (на iPhone: Настройки → Камера → Форматы → «Наиболее совместимый»).")
+    im = Image.open(path)
+    pages = [fr.copy() for fr in ImageSequence.Iterator(im)] if ext in (".tif", ".tiff") else [im.copy()]
+    if ext == ".gif": pages = [pages[0].convert("RGBA")]
+    return pages
+
+
+def render_pdf_pages(path, pages=None, max_pages=10):
+    """Скан-PDF → изображения страниц (pypdfium2, ставится вместе с pdfplumber)."""
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        raise ValueError("Для распознавания скан-PDF нужен pypdfium2 (pip install pdfplumber) — или сохраните страницы как PNG/JPG.")
+    doc = pdfium.PdfDocument(path); out = []
+    try:
+        for i in range(len(doc)):
+            if pages and (i + 1) not in pages: continue
+            if len(out) >= max_pages: break
+            page = doc[i]; w = page.get_width() or 595
+            scale = max(1.5, min(4.0, 2200.0 / w))
+            out.append(page.render(scale=scale).to_pil())
+    finally:
+        doc.close()
+    return out
+
+
+def ocr_file_text(path, pages=None, lang="rus+eng"):
+    """Файл изображения или скан-PDF → распознанный текст (строки; колонки через табуляцию)."""
+    if not os.path.isfile(path): raise ValueError("Файл не найден: " + str(path))
+    ext = os.path.splitext(path)[1].lower()
+    images = render_pdf_pages(path, pages) if ext == ".pdf" else open_image_pages(path)
+    lines = []
+    for n, im in enumerate(images, 1):
+        lines.extend(ocr_image(im, lang))
+    return "\n".join(lines)
+
+
+def read_image(path, pages=None):
+    rows = parse_ocr_text(ocr_file_text(path, pages), sheet="OCR " + os.path.basename(path))
+    if not rows: raise ValueError("Распознавание завершено, но строк спецификации не найдено. Проверьте качество снимка.")
+    return rows
+
+
+def _pdf_has_text(path):
+    try:
+        import pdfplumber
+        with pdfplumber.open(path) as pdf:
+            return any((pg.extract_text() or "").strip() for pg in pdf.pages[:10])
+    except Exception:
+        return True
 
 
 # ------------------------------------------------------------------ ядро раскроя
@@ -1048,13 +1472,38 @@ def run_gui():
         state["notes"] = list(notes or ([ "Источник: " + source ] if source else SAMPLE_NOTES))
         result_text.configure(text="Спецификация загружена: %d строк. Проверьте предпросмотр." % len(rows))
 
+    def ocr_source(source):
+        result_text.configure(text="Распознавание (Tesseract rus+eng): " + source + " …")
+        root.config(cursor="watch"); root.update()
+        try:
+            text = ocr_file_text(source)
+        except Exception as error:
+            messagebox.showerror("Распознавание (OCR)", "Ошибка на этапе распознавания изображения: %s" % error)
+            result_text.configure(text="Распознавание не выполнено.")
+            return
+        finally:
+            root.config(cursor="")
+        ocr_preview_dialog(root, text, source,
+                           lambda rows: set_source(rows, source, ["Источник (OCR, проверено вручную): " + source]),
+                           get_rows)
+
+    def open_image():
+        source = filedialog.askopenfilename(title="Выберите фото или скан спецификации", filetypes=[
+            ("Изображения и скан-PDF", "*.png *.jpg *.jpeg *.webp *.gif *.bmp *.tif *.tiff *.heic *.heif *.pdf"),
+            ("Все файлы", "*.*")])
+        if source: ocr_source(source)
+
     def open_file(extension):
         filters = {"xlsx": ("Excel", "*.xlsx *.xlsm"), "csv": ("CSV", "*.csv *.txt"),
-                   "pdf": ("PDF с текстовым слоем", "*.pdf")}
+                   "pdf": ("PDF (текст или скан)", "*.pdf")}
         label, pattern = filters[extension]
         source = filedialog.askopenfilename(title="Выберите спецификацию",
                                             filetypes=[(label, pattern), ("Все файлы", "*.*")])
         if not source: return
+        if extension == "pdf" and not _pdf_has_text(source):
+            if messagebox.askyesno("Скан-PDF", "В PDF нет текстового слоя (скан). Распознать страницы через OCR?"):
+                ocr_source(source)
+            return
         try:
             rows = load_any(source)
             set_source(rows, source, ["Источник: " + source])
@@ -1076,6 +1525,7 @@ def run_gui():
     ttk.Button(toolbar, text="Excel", command=lambda: open_file("xlsx")).pack(side="left", padx=3)
     ttk.Button(toolbar, text="CSV", command=lambda: open_file("csv")).pack(side="left", padx=3)
     ttk.Button(toolbar, text="PDF", command=lambda: open_file("pdf")).pack(side="left", padx=3)
+    ttk.Button(toolbar, text="Фото / скан (OCR)", command=open_image).pack(side="left", padx=3)
     ttk.Button(toolbar, text="Буфер обмена", command=use_clipboard).pack(side="left", padx=3)
     ttk.Button(toolbar, text="Учебный пример (15 позиций)", command=use_sample).pack(side="left", padx=3)
     ttk.Button(toolbar, text="+ Строка", command=lambda: tree.insert("", "end", values=["", "", 1, "", 12, "А500С", 1000, 1, 0, "шт", ""])).pack(side="left", padx=(18, 3))
@@ -1122,7 +1572,8 @@ def run_gui():
                            "Оптимальные комбинации (DP-карты + обмены)": "dp"}
             tlimit = num(v_tlimit.get(), -1)
             if tlimit < 0 or tlimit > 3: raise ValueError("Лимит времени на группу должен быть от 0 до 3 секунд")
-            result = calc(rows, int(num(v_stock.get())), int(num(v_kerf.get())), int(num(v_thr.get())),
+            kerf_value = kerf_int(num(v_kerf.get(), -1), lambda m: messagebox.showwarning("Рез", m))
+            result = calc(rows, int(num(v_stock.get())), kerf_value, int(num(v_thr.get())),
                           num(v_lap.get()), v_merge.get(), tlimit, algo_labels[v_algo.get()])
             state["rows"] = rows
             state["res"] = result
@@ -1160,7 +1611,8 @@ def main():
     ap.add_argument("--output")
     ap.add_argument("--sample", action="store_true")
     ap.add_argument("--stock", type=int, default=11700)
-    ap.add_argument("--kerf", type=int, default=5)
+    ap.add_argument("--kerf", type=float, default=5, help="ширина реза, мм (дробный округляется вверх)")
+    ap.add_argument("--ocr-text", help="для фото/скана: сохранить распознанный текст в файл")
     ap.add_argument("--threshold", type=int, default=1000)
     ap.add_argument("--lap", type=float, default=0, help="нахлёст в диаметрах для деталей длиннее хлыста")
     ap.add_argument("--merge-a500", action="store_true")
@@ -1185,7 +1637,22 @@ def main():
     if not (args.input or args.sample) or args.gui:
         run_gui()
         return 0
-    rows = sample_rows() if args.sample else load_any(args.input)
+    if args.sample:
+        rows = sample_rows()
+    elif os.path.splitext(args.input)[1].lower() in IMAGE_EXT or (args.input.lower().endswith(".pdf") and not _pdf_has_text(args.input)):
+        text = ocr_file_text(args.input)
+        if args.ocr_text:
+            with open(args.ocr_text, "w", encoding="utf-8") as f: f.write(text)
+            print("Распознанный текст:", args.ocr_text)
+        rows = parse_ocr_text(text, sheet="OCR " + os.path.basename(args.input))
+        if not rows: raise SystemExit("Распознавание завершено, но строк спецификации не найдено")
+        print("OCR: распознано позиций %d — ОБЯЗАТЕЛЬНО сверьте с исходником" % len(rows))
+        for r in rows:
+            w = ocr_warnings(r)
+            print("  поз.%s Ø%s %s L=%s × %s%s" % (r.pos, r.diam, r.cls, r.length, r.qty, ("  ⚠ " + "; ".join(w)) if w else ""))
+    else:
+        rows = load_any(args.input)
+    args.kerf = kerf_int(args.kerf, print)
     notes = SAMPLE_NOTES if args.sample else ["Источник: " + args.input]
     result = calc(rows, args.stock, args.kerf, args.threshold, args.lap, args.merge_a500, args.tlimit, args.algo)
     print(summary_text(result))

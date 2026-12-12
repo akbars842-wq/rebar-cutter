@@ -36,6 +36,7 @@
 
 1. Установите Python 3.10 или новее.
 2. Установите библиотеку: `pip install openpyxl` (для импорта PDF дополнительно `pdfplumber`).
+   Для фото и сканов: `pip install pytesseract numpy pillow-heif` и Tesseract OCR для Windows (UB Mannheim). Путь `C:\Program Files\Tesseract-OCR\tesseract.exe` находится автоматически (также PATH и переменная `REBAR_TESSERACT`). Русский язык: положите `rus.traineddata` и `eng.traineddata` (github.com/tesseract-ocr/tessdata) в папку `tessdata` рядом с программой — права администратора не нужны.
 3. Запустите `Запуск_Раскрой_арматуры.bat` или команду `python rebar_cutter.py`.
 
 Расчёт из командной строки:
@@ -43,9 +44,12 @@
 ```
 python rebar_cutter.py --input спецификация.xlsx --output раскрой.xlsx
 python rebar_cutter.py --sample --output раскрой_пример.xlsx
+python rebar_cutter.py --input фото_спецификации.jpg --ocr-text распознано.txt --output раскрой.xlsx
 ```
 
 Шаблон входной спецификации: `Шаблон_спецификации.xlsx`.
+
+В окне программы кнопка **«Фото / скан (OCR)»** принимает PNG, JPG/JPEG, WebP, GIF, BMP, TIFF (многостраничный), HEIC/HEIF (при установленном pillow-heif) и скан-PDF. Распознанный текст открывается в окне предпросмотра: его можно поправить, нажать «Переразобрать текст», увидеть подозрительные строки и затем применить или добавить к текущей спецификации. Дробный рез в Python-версии округляется вверх до целого миллиметра (с предупреждением); веб-версия считает дробный рез (например 2,2 мм) точно.
 
 ## Алгоритмы
 
