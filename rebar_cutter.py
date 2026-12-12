@@ -416,7 +416,7 @@ def read_pdf(path, pages=None):
 
 def load_any(path):
     ext = os.path.splitext(path)[1].lower()
-    LAST_AUDIT.update(skip=[], cons=[], mode="", pages=0, sheets=[])
+    LAST_AUDIT.update(skip=[], cons=[], mode="", pages=0, sheets=[]); del PAGE_LOG[:]
     if ext in (".xlsx", ".xlsm"):
         try:
             rows = read_xlsx(path); LAST_AUDIT["mode"] = "Excel: таблица по заголовкам"; return rows
@@ -432,7 +432,7 @@ def load_any(path):
     if ext in (".csv", ".txt"): return read_csv(path)
     if ext == ".pdf":
         try:
-            return read_pdf(path)
+            return read_pdf_hybrid(path)
         except ValueError:
             if not _pdf_has_text(path): return read_image(path)   # скан без текстового слоя → OCR
             print("В текстовом слое PDF спецификация не найдена — запускаю распознавание страниц как изображений (OCR)…")
@@ -813,7 +813,7 @@ def open_image_pages(path):
     return pages
 
 
-def render_pdf_pages(path, pages=None, max_pages=10):
+def render_pdf_pages(path, pages=None, max_pages=None):
     """Скан-PDF → изображения страниц (pypdfium2, ставится вместе с pdfplumber)."""
     try:
         import pypdfium2 as pdfium
@@ -823,7 +823,7 @@ def render_pdf_pages(path, pages=None, max_pages=10):
     try:
         for i in range(len(doc)):
             if pages and (i + 1) not in pages: continue
-            if len(out) >= max_pages: break
+            if max_pages and len(out) >= max_pages: break
             page = doc[i]; w = page.get_width() or 595
             scale = max(1.5, min(4.0, 2200.0 / w))
             out.append(page.render(scale=scale).to_pil())
@@ -853,12 +853,172 @@ def _pdf_has_text(path):
     try:
         import pdfplumber
         with pdfplumber.open(path) as pdf:
-            return any((pg.extract_text() or "").strip() for pg in pdf.pages[:10])
+            return any((pg.extract_text() or "").strip() for pg in pdf.pages)
     except Exception:
         return True
 
 
 # ------------------------------------------------------------------ ядро раскроя
+
+# ------------------------------------------------------------------ v4: постраничный гибридный разбор PDF
+STD_DIAMS = (3, 4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 22, 25, 28, 32, 36, 40, 45, 50, 55, 60, 70, 80)
+SPDS_OCR_RE = re.compile(r"(?:^|[\s|‚,_—\-])(\d{1,3})[\s|‚,_—\-]*(?:ГОСТ|TOCT|ТОСТ|OCT|ОСТ|ГОCT|FOCT)\s*Р?\s*\d{4,5}\s*[-–]\s*\d{2,4}[\s|]*([^\s|,]{3,12}(?:\s?[СCсc])?)\s*,?\s*L\s*[=\-:]\s*(\d{2,5})\s*(?:мм|MM)?[\s|.,;)]*(\d{1,4})\b[\s|.,;)]*(\d+[.,]\d+)?", re.I)
+PAGE_LOG = []
+
+
+def ocr_diam_class(tok):
+    """«984240» → (8, А240); «9124500» → (12, А500); «012A500C» → (12, А500С); «914А500С» → (14, А500С)."""
+    t = str(tok).strip().replace(" ", "")
+    m = re.match(r"^(.*?)([AАaа4ВвB8]?)(240|300|400|500|550|600|800|1000)([СCсcКK]|СП|СК)?$", t)
+    if not m: return None
+    rest = m.group(1); suf = (m.group(4) or "").upper().replace("C", "С").replace("K", "К")
+    letter = m.group(2)
+    cls = ("В" if letter in ("В", "в", "B") and m.group(3) == "500" else "А") + m.group(3) + suf
+    rest = re.sub(r"^[ØОOо@∅⌀]", "", rest)
+    if not re.match(r"^\d{1,3}$", rest): return None
+    d = int(rest)
+    if len(rest) >= 2 and d not in STD_DIAMS and int(rest[1:]) in STD_DIAMS: d = int(rest[1:])
+    elif len(rest) == 3 and int(rest[1:]) in STD_DIAMS: d = int(rest[1:])
+    if d <= 0 or d > 100: return None
+    return d, norm_class(cls)
+
+
+def spds_ocr_rows(lines, sheet, element=""):
+    """Строки спецификации СПДС «Поз. | ГОСТ … | ØdКласс, L=… мм | Кол. | Масса» в OCR/тексте листа,
+    в том числе когда слева в той же строке оказался шум чертежа (многоколоночный лист А3/А1)."""
+    rows = []; rest = []
+    for raw in lines:
+        line = str(raw or "")
+        m = SPDS_OCR_RE.search(line)
+        dc = ocr_diam_class(m.group(2)) if m else None
+        if not dc:
+            rest.append(line); continue
+        g = GOST_RE.search(line.replace("TOCT", "ГОСТ").replace("ТОСТ", "ГОСТ"))
+        rows.append(Row(sheet, element, 1, m.group(1), dc[0], dc[1], int(m.group(3)), int(m.group(4)),
+                        num(m.group(5) or 0), "шт", "PDF/OCR — проверить", g.group(0) if g else "ГОСТ 34028-2016"))
+    return rows, rest
+
+
+_CONS_PREFIX = r"(Фбм|Фм|ФМ|Цп|ЦП|Пр|Пм|Пп|Фб|Ст|Кл|Бм|Б|К|Р|П|С|Ф)"
+
+
+def fix_cons_code(s):
+    s = str(s or "").strip()
+    m = re.match(_CONS_PREFIX + r"\s*-?\s*([0-9бБ?ЗзОоIl|!]{1,3}(?:[.,][0-9бЗзОо?]{1,2})?)([аa])?", s)
+    if not m: return ""
+    tr = str.maketrans({"б": "6", "Б": "6", "?": "7", "З": "3", "з": "3", "О": "0", "о": "0", "I": "1", "l": "1", "|": "1", "!": "1", ",": "."})
+    pre = m.group(1); pre = {"ФМ": "Фм", "ЦП": "Цп"}.get(pre, pre)
+    return pre + m.group(2).translate(tr) + ("а" if m.group(3) else "")
+
+
+def page_title_cons(text):
+    """Марка конструкции листа: «Спецификация на Фм1» (без ссылок «… см. л. 12»), иначе из штампа."""
+    for l in str(text or "").splitlines():
+        if re.search(r"см\.|cм\.|cM\.|см\s|лист\s*\d", l, re.I): continue
+        m = re.search(r"Спецификаци\w*\s+(?:элементов\s+)?(?:на|ha|Ha|нa|Нa)\s+(.{2,40})", l)
+        if m:
+            codes = [fix_cons_code(x) for x in re.split(r"[,;\t|]+", m.group(1))]
+            codes = [c for c in codes if c]
+            if codes: return ", ".join(codes[:3])
+    for l in str(text or "").splitlines():
+        m = re.search(r"(Фундамент\w*|Ростверк\w*|Колонн\w*|Плит\w*|Стен\w*|Балк\w*|Пилон\w*|Цокол\w*)\s+([^\t|]{2,12})", l)
+        if m:
+            c = fix_cons_code(m.group(2))
+            if c: return c
+    return ""
+
+
+def parse_page_text(lines, page_no, element=""):
+    lines = list(lines)
+    title = element or page_title_cons("\n".join(lines))
+    a, rest = spds_ocr_rows(lines, "стр.%d" % page_no, title)
+    b = [r for r in (parse_ocr_text(rest, sheet="стр.%d" % page_no) if rest else []) if r.cls and r.length >= 100 and r.qty > 0]
+    for r in b:
+        if not r.element: r.element = title
+    rows = [r for r in a + b if r.diam > 0 and r.length > 0 and r.qty > 0]
+    for r in rows:
+        if not r.element: r.element = "стр.%d" % page_no
+    return rows
+
+
+def _render_page(path, pn):
+    """Страница PDF → изображение: 300 dpi для А4, 220 dpi для листов крупнее (текст таблиц ≥ 20 px)."""
+    import pypdfium2 as pdfium
+    doc = pdfium.PdfDocument(path)
+    try:
+        pg = doc[pn - 1]; w, h = pg.get_size()
+        return pg.render(scale=(300 if max(w, h) < 1300 else 220) / 72.0).to_pil()
+    finally:
+        doc.close()
+
+
+def read_pdf_hybrid(path, pages=None, ocr=True, progress=print):
+    """Читает ВСЕ страницы PDF: текстовый слой постранично; страницы без строк спецификации
+    (векторный «текст-кривые», скан, пустой слой) распознаются OCR. Итог по каждой странице — в PAGE_LOG."""
+    del PAGE_LOG[:]
+    if not os.path.isfile(path): raise ValueError("Файл PDF не найден: " + str(path))
+    try:
+        import pdfplumber
+    except ImportError:
+        raise ValueError("Для импорта PDF нужен установленный pdfplumber; используйте Excel или CSV.")
+    rows = []; need = []; texts = {}; scan_pages = {}
+    with pdfplumber.open(path) as pdf:
+        total = len(pdf.pages)
+        for pn, pg in enumerate(pdf.pages, 1):
+            if pages and pn not in pages: continue
+            t = pg.extract_text() or ""; texts[pn] = t
+            got = []
+            for ln in t.splitlines():
+                for mm in PDF_RE.finditer(ln):
+                    got.append(Row("стр.%d" % pn, page_title_cons(t), 1, len(got) + 1, num(mm.group(1)), mm.group(2),
+                                   int(mm.group(3)), int(mm.group(4)), num(mm.group(5)), "шт", "из PDF — проверить"))
+            if not got: got = spds_lines_to_rows(t.splitlines(), "стр.%d" % pn, "из PDF — проверить")
+            if not got and t.strip(): got = [r for r in parse_page_text(t.splitlines(), pn) if r.cls]
+            has_img = bool(getattr(pg, "images", None))
+            if has_img and got and ocr: scan_pages[pn] = got; got = []   # скан со скрытым OCR-слоем: сравним с собственным OCR
+            chars = len(re.sub(r"\s", "", t))
+            if got:
+                for r in got:
+                    if not r.element: r.element = page_title_cons(t) or "стр.%d" % pn
+                rows += got; PAGE_LOG.append((pn, "текст", len(got), sorted({r.element for r in got})))
+            elif chars < 200 or has_img or re.search(r"спецификац", t, re.I):
+                need.append(pn)
+            else:
+                PAGE_LOG.append((pn, "текст, нет спецификации", 0, []))
+    if need and ocr:
+        progress("Текстовый слой: строк %d. Страниц без текста спецификации: %d из %d — распознаю OCR…" % (len(rows), len(need), total))
+        imgs = None
+        for k, pn in enumerate(need, 1):
+            progress("  OCR: стр. %d (%d из %d)…" % (pn, k, len(need)))
+            try:
+                img = _render_page(path, pn)
+                got = parse_page_text(ocr_image(img), pn)
+                if pn in scan_pages and len(scan_pages[pn]) > len(got):
+                    got = scan_pages[pn]; rows += got
+                    PAGE_LOG.append((pn, "текст (скрытый слой скана)", len(got), sorted({r.element for r in got}))); continue
+            except Exception as e:
+                PAGE_LOG.append((pn, "OCR: ошибка " + str(e)[:80], 0, [])); continue
+            rows += got
+            PAGE_LOG.append((pn, "OCR" if got else "OCR, нет спецификации", len(got), sorted({r.element for r in got})))
+    elif need:
+        for pn in need: PAGE_LOG.append((pn, "нужен OCR (отключён)", 0, []))
+    PAGE_LOG.sort(key=lambda x: x[0])
+    LAST_AUDIT["pages"] = total
+    LAST_AUDIT["mode"] = "PDF: постраничный гибридный разбор (текст + OCR)"
+    rows.sort(key=lambda r: int(re.sub(r"\D", "", r.sheet) or 0))
+    if not rows:
+        raise ValueError("В PDF (страниц: %d) не найдено строк спецификации ни в текстовом слое, ни после OCR." % total)
+    return rows
+
+
+def page_log_text():
+    if not PAGE_LOG: return ""
+    total = LAST_AUDIT.get("pages") or len(PAGE_LOG)
+    out = ["  Прочитано страниц: %d из %d" % (len(PAGE_LOG), total)]
+    for pn, how, n, cons in PAGE_LOG:
+        out.append("    стр.%-3d %-26s позиций %-3d %s" % (pn, how, n, ", ".join(cons)))
+    return "\n".join(out)
+
 def split_long(length, stock, lap):
     """Деталь длиннее хлыста: режем на сегменты <= stock, добавляя нахлёст lap на каждый стык."""
     if length <= stock: return [length]
@@ -1172,6 +1332,7 @@ def import_audit(rows, path=""):
     for r in rows: by.setdefault((r.diam, r.cls), set()).add(gost_for(r.cls, r.gost))
     for (d, c), gs in sorted(by.items(), key=lambda k: (float(k[0][0]), k[0][1])):
         out.append("    Ø%s %-10s %.3f кг/м  %s" % (d, c or "—", row_kgm(Row(diam=d, cls=c)), "; ".join(sorted(x for x in gs if x)) or "ГОСТ не определён"))
+    if PAGE_LOG: out.append(page_log_text())
     for sh, line, why in LAST_AUDIT.get("skip", []):
         out.append("  Пропущено [%s]: «%s» — %s" % (sh, line, why))
     for r in rows:
@@ -1898,7 +2059,7 @@ def main():
         return 0
     if args.sample:
         rows = sample_rows()
-    elif os.path.splitext(args.input)[1].lower() in IMAGE_EXT or (args.input.lower().endswith(".pdf") and not _pdf_has_text(args.input)):
+    elif os.path.splitext(args.input)[1].lower() in IMAGE_EXT:
         text = ocr_file_text(args.input)
         if args.ocr_text:
             with open(args.ocr_text, "w", encoding="utf-8") as f: f.write(text)
